@@ -429,6 +429,86 @@ class TrendTest(unittest.TestCase):
         self.assertEqual(installer.interleave_hook(new,sources),new)
         with self.assertRaises(ValueError):installer.interleave_hook(old.replace('--quiet','--changed',1),sources)
 
+    def test_lane_flat_history_has_identical_dot_positions_in_every_column(self):
+        start = NOW-timedelta(days=14)
+        times = [start+timedelta(days=day) for day in range(15)]
+        for value in (0, 1, 240*1024**3, 13*1024**4):
+            values = [value]*len(times)
+            low, high = trend.lane_bounds(values)
+            for columns in (10, 39, 73):
+                cells = trend.lane_cells(times, values, start, NOW, low, high, columns, 2)
+                self.assertTrue(any(any(row) for row in cells))
+                for row in cells:
+                    self.assertEqual(len(set(row)), 1, 'Flat data must not oscillate across columns')
+
+    def test_lane_preserves_missing_long_gaps_and_measured_zero(self):
+        start = NOW-timedelta(days=14)
+        times = [start+timedelta(days=day) for day in (1, 2, 3, 10)]
+        cells = trend.lane_cells(times, [10, None, 0, 10], start, NOW, 0, 11, 141, 2)
+        self.assertEqual(sum(mask.bit_count() for row in cells for mask in row), 3)
+
+    def test_lane_loader_does_not_turn_unranked_users_into_zero(self):
+        self.write_report('📦 总 2 TiB · 🆓 剩 256 GiB\n'+REPORT, days=2)
+        trend.collect(self.config, now=NOW)
+        self.write_report('📦 总 2 TiB · 🆓 剩 0 B\n'+REPORT.replace('alice', 'carol'), days=1)
+        trend.collect(self.config, now=NOW)
+        with contextlib.closing(sqlite3.connect(self.config['database'])) as db:
+            history = trend.load_lane_history(db, 'home', NOW-timedelta(days=14), NOW)
+        self.assertEqual(history.lanes[0].name, 'carol')
+        self.assertEqual(history.lanes[0].values, [None, 1024**4])
+        self.assertEqual(history.lanes[-1].values, [256*1024**3, 0])
+        self.assertEqual(history.lanes[-2].name, 'Others')
+        self.assertEqual(history.total, 2*1024**4)
+
+    def test_lane_increase_is_not_smoothed_away_or_made_periodic(self):
+        start = NOW-timedelta(days=1)
+        values = [2400, 2500]
+        low, high = trend.lane_bounds(values)
+        cells = trend.lane_cells([start, NOW], values, start, NOW, low, high, 40, 2)
+        positions = [[] for _ in range(80)]
+        for row, masks in enumerate(cells):
+            for column, mask in enumerate(masks):
+                for dy, bits in enumerate(trend.BRAILLE_BITS):
+                    for dx, bit in enumerate(bits):
+                        if mask & bit:
+                            positions[column*2+dx].append(row*4+dy)
+        self.assertGreater(min(positions[0]), max(positions[-1]))
+        for left, right in zip(positions, positions[1:]):
+            self.assertGreaterEqual(min(left), max(right))
+
+    def test_lane_layout_keeps_every_color_in_its_own_rows_and_labels_scales(self):
+        start = NOW-timedelta(days=14)
+        times = [start+timedelta(days=day) for day in range(15)]
+        keys, colors = trend.share_style(10)
+        values = [1300, 430, 310, 310, 260, 250, 240, 240, 3906, 4]
+        lanes = [trend.TrendLane(key, f'directory_{key}', value*1024**3,
+                                 [value*1024**3]*15, color)
+                 for key, color, value in zip(keys, colors, values)]
+        history = trend.LaneHistory(times, lanes, 7250*1024**3)
+        for width in (40, 60, 80, 120):
+            chart = trend.render_lane_chart({'id': 'storage'}, history, start, NOW,
+                                            width=width, color=True)
+            self.assertIn('各行独立纵轴', chart)
+            for index, lane in enumerate(lanes):
+                rows = chart.splitlines()[1+index*2:3+index*2]
+                plot = '\n'.join(row.split(' │ ', 1)[0] for row in rows)
+                dot_colors = re.findall(r'\x1b\[(\d+)m[\u2801-\u28ff]', plot)
+                self.assertTrue(dot_colors)
+                self.assertEqual(set(dot_colors), {str(lane.color)})
+                self.assertIn('范围', rows[1])
+                self.assertTrue(all(trend.display_width(row) <= width for row in rows))
+
+    def test_default_show_uses_lanes_and_reads_old_capacityless_history(self):
+        self.write_report()
+        trend.collect(self.config, now=NOW)
+        before = Path(self.config['database']).stat().st_mtime_ns
+        chart = trend.show(self.config, start=NOW-timedelta(days=14), end=NOW)
+        self.assertIn('各行独立纵轴', chart)
+        self.assertIn('alice', chart)
+        self.assertIn('范围', chart)
+        self.assertNotIn('\x1b', chart)
+        self.assertEqual(Path(self.config['database']).stat().st_mtime_ns, before)
+
     def test_expand_scan_ranking_preserves_schedule_and_other_jobs(self):
         expander=module('expand_topk',ROOT/'disk-trend/expand_topk.py')
         old='# get_user_topk /home 5 > /var/cache/home_topk_user\n0 2 * * * /home/xfan/.local/bin/get_user_topk /home 5 > /var/cache/home_topk_user\n0 8 * * * unrelated_job\n'

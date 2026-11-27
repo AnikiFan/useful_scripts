@@ -667,13 +667,147 @@ def render_share_chart(source, history, start, end, *, width=80, height=15, colo
     return '\n'.join(lines)+'\n'
 
 
-def show(config, *, start, end, source_id=None, width=80, height=15, color=False, style="share"):
+@dataclass
+class TrendLane:
+    """One independently colored series with its latest measured amount."""
+    key: str
+    name: str
+    latest: int
+    values: list
+    color: int
+
+
+@dataclass
+class LaneHistory:
+    """Independent series; missing ranked observations remain unknown."""
+    times: list
+    lanes: list
+    total: int | None
+
+
+def load_lane_history(connection, source_id, start, end):
+    """Reuse ranked observations and add Other only when capacity is complete."""
+    times, names, series = load_series(connection, source_id, start, end, top=8)
+    if not times:
+        return LaneHistory([], [], None)
+    shares = load_share_history(connection, source_id, start, end)
+    _, colors = share_style(10)
+    lanes = []
+    free = None
+    for index, ((name, latest), values) in enumerate(zip(names, series)):
+        if name == '剩余空间':
+            free = TrendLane('9', '空余', latest, values, 97)
+        else:
+            lanes.append(TrendLane(str(index+1), name, latest, values, colors[index]))
+    if shares.amounts[-1] is not None:
+        others = [amounts[-2] if amounts is not None else None for amounts in shares.amounts]
+        lanes.append(TrendLane('O', 'Others', others[-1], others, 90))
+    if free is not None:
+        lanes.append(free)
+    return LaneHistory(times, lanes, shares.totals[-1])
+
+
+def lane_bounds(values):
+    """Keep one linear range for the whole time window, including true zeroes."""
+    measured = [value for value in values if value is not None]
+    low, high = min(measured), max(measured)
+    padding = max((high-low)*0.1, high*0.05, 1)
+    return max(0, low-padding), high+padding
+
+
+def lane_cells(times, values, start, end, low, high, columns, height):
+    """Draw one color at 2x4 dots per cell, without time-dependent dithering."""
+    cells = [[0]*columns for _ in range(height)]
+    pixel_width, pixel_height = columns*2, height*4
+    previous = None
+    for timestamp, value in zip(times, values):
+        if value is None:
+            previous = None
+            continue
+        x = min(pixel_width-1, max(0, round(
+            (timestamp-start).total_seconds() / (end-start).total_seconds() * (pixel_width-1))))
+        y = min(pixel_height-1, max(0, round((high-value)/(high-low)*(pixel_height-1))))
+        if previous is not None and timestamp-previous[2] <= timedelta(hours=48):
+            points = segment(previous[0], previous[1], x, y)
+        else:
+            points = [(x, y)]
+        for column, row in points:
+            cells[row//4][column//2] |= BRAILLE_BITS[row%4][column%2]
+        previous = (x, y, timestamp)
+    return cells
+
+
+def lane_range_text(low, high):
+    """Use a common unit and enough precision to make each lane's scale clear."""
+    divisor = 1
+    unit = 'B'
+    for candidate in ('KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'):
+        if high/divisor < 1024:
+            break
+        divisor *= 1024
+        unit = candidate
+    return f'范围 {low/divisor:.4g}–{high/divisor:.4g} {unit}'
+
+
+def render_lane_chart(source, history, start, end, *, width=80, height=15, color=False):
+    """Show separate Braille trends so no users compete for a cell's color."""
+    title = f"磁盘趋势 · {safe_text(source.get('label', source['id']))}"
+    if not history.times:
+        return title + '\n  此时间段尚无历史观测。\n'
+    if history.total is not None:
+        title += f' · 总 {human_bytes(history.total)}'
+    # At least two rows (eight vertical dots) per series. --height is the
+    # minimum total plot height; every lane keeps the same height.
+    lane_height = max(2, math.ceil(height/len(history.lanes)))
+    label_width = min(34, width//2)
+    columns = max(10, width-7-label_width)
+    ticks = time_ticks(start, end, columns)
+    grid_columns = {column for column, _ in ticks}
+    lines = [title]
+    for lane in history.lanes:
+        low, high = lane_bounds(lane.values)
+        cells = lane_cells(history.times, lane.values, start, end, low, high, columns, lane_height)
+        suffix = f' {human_bytes(lane.latest)}'
+        if history.total is not None:
+            suffix += f' {percent_text(100*lane.latest/history.total)}'
+        name = safe_text(lane.name)
+        available = label_width-display_width(suffix)
+        if display_width(name) > available:
+            while name and display_width(name+'…') > available:
+                name = name[:-1]
+            name += '…'
+        labels = [name+suffix, lane_range_text(low, high)]
+        for row, masks in enumerate(cells):
+            chars = []
+            for column, mask in enumerate(masks):
+                if mask:
+                    chars.append(share_color(chr(0x2800+mask), lane.color, color))
+                else:
+                    chars.append(share_color('┆', 90, color) if column in grid_columns else ' ')
+            label = labels[row] if row < len(labels) else ''
+            key = lane.key if row == 0 else ''
+            lines.append(share_color(f'{key:>2}', lane.color, color) + ' │' + ''.join(chars) +
+                         ' │ ' + share_color(label, lane.color, color))
+    lines.append('   └'+''.join('┬' if column in grid_columns else '─' for column in range(columns)))
+    axis = [' ']*columns
+    for column, label in ticks:
+        offset = max(0, min(columns-len(label), column-len(label)//2))
+        axis[offset:offset+len(label)] = label
+    lines.append('    '+''.join(axis))
+    lines.append(f'  更新 {history.times[-1].astimezone():%m-%d %H:%M} · {len(history.times)} 帧 · 各行独立纵轴 · 空白=缺测')
+    return '\n'.join(lines)+'\n'
+
+
+def show(config, *, start, end, source_id=None, width=80, height=15, color=False, style="lanes"):
     """Read local history only; login never reads or scans network storage."""
     sources = [s for s in config['sources'] if source_id is None or s['id']==source_id]
     if not sources:
         raise ValueError('未知数据源')
     path = Path(config['database'])
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
+        if style == 'lanes':
+            return '\n'.join(render_lane_chart(source, load_lane_history(connection,source['id'],start,end),
+                                               start,end,width=width,height=height,color=color) for source in sources)
         if style == 'share':
             return '\n'.join(render_share_chart(source, load_share_history(connection,source['id'],start,end),
                                                    start,end,width=width,height=height,color=color) for source in sources)
@@ -706,14 +840,15 @@ def main(argv=None):
     parser.add_argument('command',choices=['collect','show','summary'])
     parser.add_argument('--config',type=Path,default=DEFAULT_CONFIG)
     parser.add_argument('--quiet',action='store_true',help='失败时静默退出，供登录提示使用')
-    parser.add_argument('--style', choices=['share','lines'], default='share', help='百分比堆叠图，或旧版对数曲线')
+    parser.add_argument('--style', choices=['lanes','share','lines'], default='lanes',
+                        help='分行 Braille 趋势（默认）、旧版堆叠图或旧版对数曲线')
     parser.add_argument('--source',help='仅显示 home / storage / storage2')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--days',type=int,help='过去多少天，默认14')
     group.add_argument('--since',help='起始日期或ISO时间')
     parser.add_argument('--until',help='结束日期或ISO时间；日期包含当日')
     parser.add_argument('--width',type=int,default=min(120,shutil.get_terminal_size((80,24)).columns))
-    parser.add_argument('--height',type=int,default=15)
+    parser.add_argument('--height',type=int,default=15,help='绘图区高度；分行图每条趋势至少占两行')
     parser.add_argument('--color',choices=['auto','always','never'],default='auto')
     args = parser.parse_args(argv)
     try:
