@@ -498,16 +498,61 @@ class TrendTest(unittest.TestCase):
                 self.assertIn('范围', rows[1])
                 self.assertTrue(all(trend.display_width(row) <= width for row in rows))
 
-    def test_default_show_uses_lanes_and_reads_old_capacityless_history(self):
+    def test_optional_lanes_read_old_capacityless_history(self):
         self.write_report()
         trend.collect(self.config, now=NOW)
         before = Path(self.config['database']).stat().st_mtime_ns
-        chart = trend.show(self.config, start=NOW-timedelta(days=14), end=NOW)
+        chart = trend.show(self.config, start=NOW-timedelta(days=14), end=NOW, style='lanes')
         self.assertIn('各行独立纵轴', chart)
         self.assertIn('alice', chart)
         self.assertIn('范围', chart)
         self.assertNotIn('\x1b', chart)
         self.assertEqual(Path(self.config['database']).stat().st_mtime_ns, before)
+
+    def test_stacked_boundaries_are_cumulative_and_do_not_draw_zero_layers(self):
+        history = trend.ShareHistory([NOW], ['a', 'b', 'Others', '空余'],
+                                     [[20, 0, 30, 50]], [100], [('a', 20), ('b', 0)])
+        self.assertEqual(trend.cumulative_boundaries(history), [[20], [None], [50]])
+
+    def test_stacked_outlines_keep_all_users_and_constant_data_horizontal(self):
+        start = NOW-timedelta(days=14)
+        times = [start+timedelta(days=day) for day in range(15)]
+        amounts = [1300, 430, 310, 310, 260, 250, 240, 240, 3906, 4]
+        names = [f'user{i}' for i in range(8)] + ['Others', '空余']
+        history = trend.ShareHistory(times, names, [amounts]*15, [7250]*15,
+                                     list(zip(names[:8], amounts[:8])))
+        for columns in (10, 43, 80):
+            cells = trend.stacked_boundary_cells(history, start, NOW, columns, 15)
+            self.assertLessEqual(len(cells), 30)
+            self.assertGreaterEqual(len(cells), 15)
+            for row in cells:
+                self.assertTrue(all(cell == row[0] for cell in row), 'No artificial time oscillation')
+                self.assertTrue(all(len(cell) <= 1 for cell in row))
+            for column in range(columns):
+                self.assertEqual({index for row in cells for index in row[column]}, set(range(9)))
+        chart = trend.render_stacked_chart({'id': 'storage'}, history, start, NOW, color=True)
+        self.assertIn('线=各层累计上界', chart)
+        self.assertNotRegex(chart, '[▁▂▃▄▅▆▇█]')
+        self.assertNotIn('白色线段', chart)
+        self.assertIn('100%', chart)
+        self.assertIn('0%', chart)
+
+    def test_stacked_subresolution_collisions_are_marked_without_discarding_dots(self):
+        amounts = [100, 100, 100, 100, 100, 100, 100, 100, 99190, 10]
+        names = [f'user{i}' for i in range(8)] + ['Others', '空余']
+        history = trend.ShareHistory([NOW-timedelta(hours=1)], names, [amounts], [100000], [])
+        chart = trend.render_stacked_chart({'id': 'storage'}, history, NOW-timedelta(days=1), NOW,
+                                          color=True)
+        self.assertIn('白色线段含多条重合边界', chart)
+        self.assertNotRegex(chart, '[▁▂▃▄▅▆▇█]')
+
+    def test_default_show_uses_unfilled_stacked_boundaries(self):
+        self.write_report('📦 总 2 TiB · 🆓 剩 256 GiB\n'+REPORT)
+        trend.collect(self.config, now=NOW)
+        chart = trend.show(self.config, start=NOW-timedelta(days=14), end=NOW)
+        self.assertIn('磁盘堆叠边界', chart)
+        self.assertNotIn('各行独立纵轴', chart)
+        self.assertNotRegex(chart, '[▁▂▃▄▅▆▇█]')
 
     def test_expand_scan_ranking_preserves_schedule_and_other_jobs(self):
         expander=module('expand_topk',ROOT/'disk-trend/expand_topk.py')

@@ -798,13 +798,112 @@ def render_lane_chart(source, history, start, end, *, width=80, height=15, color
     return '\n'.join(lines)+'\n'
 
 
-def show(config, *, start, end, source_id=None, width=80, height=15, color=False, style="lanes"):
+def cumulative_boundaries(history):
+    """Trace each nonempty layer's upper edge; free space ends at the 100% axis."""
+    series = [[] for _ in history.names[:-1]]
+    for amounts, total in zip(history.amounts, history.totals):
+        running = 0
+        for index, values in enumerate(series):
+            if amounts is None:
+                values.append(None)
+                continue
+            running += amounts[index]
+            # An unranked/zero-thickness layer has no separate visible edge.
+            values.append(100*running/total if amounts[index] > 0 else None)
+    return series
+
+
+def stacked_boundary_cells(history, start, end, columns, height):
+    """Choose a single plot height that separates named lines where possible."""
+    series = cumulative_boundaries(history)
+    best = None
+    for candidate in range(max(height, len(history.names)), max(30, height)+1):
+        layers = [lane_cells(history.times, values, start, end, 0, 100, columns, candidate)
+                  for values in series]
+        cells = [[{} for _ in range(columns)] for _ in range(candidate)]
+        for index, layer in enumerate(layers):
+            for row, masks in enumerate(layer):
+                for column, mask in enumerate(masks):
+                    if mask:
+                        cells[row][column][index] = mask
+        # Other can approach the fixed 100% edge; it must not force a huge plot.
+        conflicts = sum(sum(index < len(series)-1 for index in cell) > 1
+                        for row in cells for cell in row)
+        if best is None or conflicts < best[0]:
+            best = (conflicts, cells)
+        if conflicts == 0:
+            break
+    return best[1]
+
+
+def render_stacked_chart(source, history, start, end, *, width=80, height=15, color=False):
+    """Keep cumulative shares on one axis, drawing outlines without any fill."""
+    if not history.times or history.amounts[-1] is None:
+        return render_share_chart(source, history, start, end, width=width, height=height, color=color)
+    percentages = share_percentages(history.amounts[-1], history.totals[-1])
+    _, colors = share_style(len(history.names))
+    texts = share_labels(history, percentages, max(20, width//2))
+    label_width = max(display_width(text) for text in texts)
+    columns = max(10, width-10-label_width)
+    cells = stacked_boundary_cells(history, start, end, columns, height)
+    height = len(cells)
+    y_ticks = {round((100-value)/100*(height-1)): f'{value}%' for value in (0, 25, 50, 75, 100)}
+    x_ticks = time_ticks(start, end, columns)
+    grid_columns = {column for column, _ in x_ticks}
+    running, targets = 0.0, []
+    for index, percent in enumerate(percentages):
+        targets.append((round((1-(running+percent/2)/100)*(height-1)), index))
+        running += percent
+    targets.sort(key=lambda item: (item[0], -item[1]))
+    rows = []
+    for desired, _ in targets:
+        rows.append(max(desired, rows[-1]+1 if rows else 0))
+    for index in range(len(rows)-1, -1, -1):
+        rows[index] = min(rows[index], height-1 if index == len(rows)-1 else rows[index+1]-1)
+    labels = {row: index for row, (_, index) in zip(rows, targets)}
+    title = f"磁盘堆叠边界 · {safe_text(source.get('label', source['id']))} · 总 {human_bytes(history.totals[-1])}"
+    lines = [title]
+    overlapping = False
+    for row, row_cells in enumerate(cells):
+        chars = []
+        for column, cell in enumerate(row_cells):
+            if cell:
+                mask = 0
+                for bits in cell.values():
+                    mask |= bits
+                # Keep every dot when resolution is exhausted, and mark the
+                # collision neutrally instead of inventing a colored wave.
+                overlapping |= len(cell) > 1
+                code = colors[next(iter(cell))] if len(cell) == 1 else 97
+                chars.append(share_color(chr(0x2800+mask), code, color))
+            else:
+                grid = '┼' if row in y_ticks and column in grid_columns else '┄' if row in y_ticks else '┆' if column in grid_columns else ' '
+                chars.append(share_color(grid, 90, color) if grid != ' ' else ' ')
+        label = share_color(texts[labels[row]], colors[labels[row]], color) if row in labels else ''
+        mark = '├' if row in y_ticks else '│'
+        lines.append(f'{y_ticks.get(row, ""):>5} {mark}'+''.join(chars)+' │ '+label)
+    lines.append('      └'+''.join('┬' if column in grid_columns else '─' for column in range(columns)))
+    axis = [' ']*columns
+    for column, label in x_ticks:
+        offset = max(0, min(columns-len(label), column-len(label)//2))
+        axis[offset:offset+len(label)] = label
+    lines.append('       '+''.join(axis))
+    lines.append(f'  更新 {history.times[-1].astimezone():%m-%d %H:%M} · 线=各层累计上界 · 空白=缺测')
+    if overlapping:
+        lines.append('  白色线段含多条重合边界，精确用量见右侧。')
+    return '\n'.join(lines)+'\n'
+
+
+def show(config, *, start, end, source_id=None, width=80, height=15, color=False, style="stacked"):
     """Read local history only; login never reads or scans network storage."""
     sources = [s for s in config['sources'] if source_id is None or s['id']==source_id]
     if not sources:
         raise ValueError('未知数据源')
     path = Path(config['database'])
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=1)) as connection:
+        if style == 'stacked':
+            return '\n'.join(render_stacked_chart(source, load_share_history(connection,source['id'],start,end),
+                                                  start,end,width=width,height=height,color=color) for source in sources)
         if style == 'lanes':
             return '\n'.join(render_lane_chart(source, load_lane_history(connection,source['id'],start,end),
                                                start,end,width=width,height=height,color=color) for source in sources)
@@ -840,15 +939,15 @@ def main(argv=None):
     parser.add_argument('command',choices=['collect','show','summary'])
     parser.add_argument('--config',type=Path,default=DEFAULT_CONFIG)
     parser.add_argument('--quiet',action='store_true',help='失败时静默退出，供登录提示使用')
-    parser.add_argument('--style', choices=['lanes','share','lines'], default='lanes',
-                        help='分行 Braille 趋势（默认）、旧版堆叠图或旧版对数曲线')
+    parser.add_argument('--style', choices=['stacked','lanes','share','lines'], default='stacked',
+                        help='无填充堆叠边界（默认）、分行趋势、旧版填充堆叠或对数曲线')
     parser.add_argument('--source',help='仅显示 home / storage / storage2')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--days',type=int,help='过去多少天，默认14')
     group.add_argument('--since',help='起始日期或ISO时间')
     parser.add_argument('--until',help='结束日期或ISO时间；日期包含当日')
     parser.add_argument('--width',type=int,default=min(120,shutil.get_terminal_size((80,24)).columns))
-    parser.add_argument('--height',type=int,default=15,help='绘图区高度；分行图每条趋势至少占两行')
+    parser.add_argument('--height',type=int,default=15,help='最小图高；堆叠按需扩至30行，分行图每条至少两行')
     parser.add_argument('--color',choices=['auto','always','never'],default='auto')
     args = parser.parse_args(argv)
     try:
