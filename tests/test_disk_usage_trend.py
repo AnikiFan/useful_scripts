@@ -1,4 +1,5 @@
 import contextlib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import importlib.machinery
 import importlib.util
@@ -6,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tempfile
@@ -342,6 +344,80 @@ class TrendTest(unittest.TestCase):
         for i in range(1,9):self.assertIn(f'{i} username_{i} 1 GiB 1.0%',chart)
         self.assertIn('9 空余 11 GiB 11.0%',chart)
         self.assertIn('O Others 81 GiB 81.0%',chart)
+
+    @staticmethod
+    def cell_areas(cell):
+        """Decode actual ANSI block coverage, excluding legend-only colors."""
+        match = re.fullmatch(r'\x1b\[([0-9;]+)m(.)\x1b\[0m', cell)
+        if match is None:
+            raise AssertionError(f'Unexpected cell: {cell!r}')
+        codes = [int(code) for code in match[1].split(';')]
+        block = match[2]
+        if len(codes) == 1:
+            return Counter({codes[0]: 8})
+        foreground, background = codes
+        if block not in ' ▁▂▃▄▅▆▇█':
+            return Counter({background - 10: 8})
+        covered = ' ▁▂▃▄▅▆▇█'.index(block)
+        result = Counter()
+        result[foreground] += covered
+        result[background - 10] += 8 - covered
+        return +result
+
+    def test_multicolor_cells_preserve_every_band_and_area_across_four_columns(self):
+        colors = [96, 93, 95, 92, 94, 91, 35, 32, 90, 97]
+        patterns = [
+            [8, 7, 7, 7, 7, 6, 6, 6],  # observed missing green band
+            [4, 4, 3, 2, 2, 1, 0, 0],
+            list(range(7, -1, -1)),  # eight small bands, including both extremes
+        ]
+        for members in patterns:
+            for offset in range(4):
+                with self.subTest(members=members, offset=offset):
+                    areas = Counter()
+                    for column in range(offset, offset + 4):
+                        cell = trend.share_cell(members, colors, column=column)
+                        areas.update(self.cell_areas(cell))
+                    expected = Counter(colors[index] for index in members)
+                    self.assertEqual(areas, Counter({code: count*4 for code, count in expected.items()}))
+
+    def test_single_boundary_keeps_eighth_block_precision_and_grid(self):
+        colors = [96, 93]
+        for top_count in range(9):
+            members = [1]*top_count + [0]*(8-top_count)
+            expected = Counter(colors[index] for index in members)
+            for column in range(4):
+                cell = trend.share_cell(members, colors, column=column)
+                self.assertEqual(self.cell_areas(cell), expected)
+        self.assertEqual(trend.share_cell([0]*8, colors, column=0, grid='┼'),
+                         '\x1b[30;106m┼\x1b[0m')
+
+    def test_observed_storage_shares_show_green_inside_plot_at_default_height(self):
+        # Same proportions as the affected 72.5 TiB chart, with anonymous names.
+        amounts = [1300, 430, 310, 310, 260, 250, 240, 240, 3906, 4]
+        names = [f'user{i}' for i in range(1, 9)] + ['Others', '空余']
+        start = NOW - timedelta(days=14)
+        times = [start + timedelta(days=day) for day in range(15)]
+        history = trend.ShareHistory(times, names, [amounts]*15, [7250]*15,
+                                     list(zip(names[:8], amounts[:8])))
+        for width in (60, 80, 120):
+            chart = trend.render_share_chart({'id': 'storage'}, history, start, NOW,
+                                             width=width, height=15, color=True)
+            graph = [line[7:].split(' │ ', 1)[0] for line in chart.splitlines()[1:16]]
+            cells = [re.findall(r'\x1b\[[0-9;]+m.\x1b\[0m', line) for line in graph]
+            self.assertEqual(len(chart.splitlines()), 19)
+            self.assertTrue(all(trend.display_width(line) <= width for line in chart.splitlines()[1:16]))
+            for column in range(len(cells[0])):
+                visible = Counter()
+                for row in cells:
+                    visible.update(self.cell_areas(row[column]))
+                self.assertGreater(visible[32], 0, (width, column))
+            for first in range(0, len(cells[0])-3):
+                visible = Counter()
+                for row in cells:
+                    for cell in row[first:first+4]:
+                        visible.update(self.cell_areas(cell))
+                self.assertTrue(set([96, 93, 95, 92, 94, 91, 35, 32]) <= set(visible))
 
     def test_compact_v2_migration_removes_only_duplicate_summaries(self):
         sources=installer.CONFIG['sources']

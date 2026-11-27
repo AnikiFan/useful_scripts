@@ -553,6 +553,33 @@ def share_color(text, code, enabled):
     return f'\033[{code}m{text}\033[0m' if enabled else text
 
 
+def share_cell(members, colors, *, column, grid=' '):
+    """Render eight vertical samples without discarding interior color bands.
+
+    A terminal cell supports only two colors. When three or more bands meet,
+    sample each half at one of four horizontal phases. Across four adjacent
+    cells with the same bands, every original sample contributes equally.
+    Ordinary one- and two-color cells retain eighth-block precision.
+    """
+    if len(set(members)) > 2:
+        phase = column % 4
+        top, bottom = members[phase], members[phase + 4]
+        count = 4
+    else:
+        top, bottom = members[0], members[-1]
+        count = 0
+        for member in reversed(members):
+            if member != bottom:
+                break
+            count += 1
+    if top == bottom:
+        if grid != ' ':
+            return f'\033[30;{colors[bottom]+10}m{grid}\033[0m'
+        return share_color('█', colors[bottom], True)
+    block = ' ▁▂▃▄▅▆▇█'[count]
+    return f'\033[{colors[bottom]};{colors[top]+10}m{block}\033[0m'
+
+
 def share_labels(history, percentages, width):
     """Put names, absolute usage and percentages beside the matching areas."""
     ids, _ = share_style(len(history.names))
@@ -604,7 +631,6 @@ def render_share_chart(source, history, start, end, *, width=80, height=15, colo
     complete = sum(value is not None for value in history.amounts)
     title += f' · 总 {human_bytes(history.totals[-1])}'
     lines = [title]
-    lower_blocks = ' ▁▂▃▄▅▆▇█'
     for row in range(height):
         chars = []
         for column, values in enumerate(pixels):
@@ -626,19 +652,7 @@ def render_share_chart(source, history, start, end, *, width=80, height=15, colo
             if not color:
                 chars.append(ids[members[4]])
                 continue
-            bottom, top = members[-1], members[0]
-            if bottom == top:
-                if grid != ' ':
-                    chars.append(f'\033[30;{colors[bottom]+10}m{grid}\033[0m')
-                else:
-                    chars.append(share_color('█',colors[bottom],True))
-            else:
-                count = 0
-                for member in reversed(members):
-                    if member != bottom:
-                        break
-                    count += 1
-                chars.append(f'\033[{colors[bottom]};{colors[top]+10}m{lower_blocks[count]}\033[0m')
+            chars.append(share_cell(members, colors, column=column, grid=grid))
         value = share_color(label_texts[labels[row]] + ' ' * (label_width - display_width(label_texts[labels[row]])),colors[labels[row]],color) if row in labels else ' '*label_width
         mark = '├' if row in y_ticks else '│'
         lines.append(f'{y_ticks.get(row, ""):>5} {mark}'+''.join(chars)+' │ '+value)
